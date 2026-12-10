@@ -1,139 +1,334 @@
+import os
+import asyncio
 import numpy as np
 import faiss
 import google.generativeai as genai
-import asyncio
 import aioconsole
-import os
-from PyPDF2 import PdfReader
-from dotenv import load_dotenv
 
-load_dotenv()
+from dotenv import load_dotenv
+from PyPDF2 import PdfReader
+
+
+# ---------------- CONFIG ----------------
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PDF_PATH_FILE = os.path.join(BASE_DIR, "pdf_path.txt")
+
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
 API_KEY = os.getenv("GOOGLE_API_KEY")
+
+if not API_KEY:
+    raise RuntimeError("GOOGLE_API_KEY missing in .env file")
 
 genai.configure(api_key=API_KEY)
 
-PDF_PATH_FILE = "pdf_path.txt"
-
-EMBED_MODEL = "models/text-embedding-004"
+EMBED_MODEL = "models/gemini-embedding-001"
 CHAT_MODEL = "gemini-2.5-flash"
 
 
+# ---------------- PDF EXTRACTION ----------------
+
 def extract_text(file_path):
     reader = PdfReader(file_path)
-    text = ""
+
+    text = []
+
     for page in reader.pages:
         content = page.extract_text()
-        if content:
-            text += content + "\n"
-    return text
 
+        if content:
+            text.append(content)
+
+    return "\n".join(text)
+
+
+# ---------------- CHUNKING ----------------
 
 def chunk_text(text, chunk_size=500):
     words = text.split()
-    return [" ".join(words[i:i+chunk_size]) for i in range(0, len(words), chunk_size)]
+
+    if not words:
+        return []
+
+    return [
+        " ".join(words[i:i + chunk_size])
+        for i in range(0, len(words), chunk_size)
+    ]
 
 
-def embed(text_list):
+# ---------------- EMBEDDINGS ----------------
+
+def embed(text_list, task_type="retrieval_document"):
+
     response = genai.embed_content(
         model=EMBED_MODEL,
         content=text_list,
-        task_type="retrieval_document"
+        task_type=task_type
     )
-    if isinstance(response, list):
-        return np.array([r["embedding"] for r in response]).astype("float32")
-    return np.array(response["embedding"]).astype("float32")
 
+    # Handle possible SDK response formats
+    if isinstance(response, dict):
+
+        if "embeddings" in response:
+            embeddings = response["embeddings"]
+
+        elif "embedding" in response:
+            embeddings = response["embedding"]
+
+        else:
+            raise ValueError(
+                f"Unexpected embedding response: {response}"
+            )
+
+    else:
+        embeddings = response
+
+    # Single embedding response
+    if isinstance(embeddings, dict):
+        embeddings = embeddings["values"]
+
+    # Batch embedding response
+    if isinstance(embeddings, list) and embeddings:
+        if isinstance(embeddings[0], dict):
+            embeddings = [
+                item.get("values", item.get("embedding"))
+                for item in embeddings
+            ]
+
+    array = np.asarray(embeddings, dtype=np.float32)
+
+    if array.ndim == 1:
+        array = array.reshape(1, -1)
+
+    return array
+
+
+# ---------------- VECTOR STORE ----------------
 
 class VectorStore:
+
     def __init__(self, dim):
         self.index = faiss.IndexFlatL2(dim)
         self.chunks = []
 
     def add(self, embeddings, chunks):
+
+        if len(embeddings) != len(chunks):
+            raise ValueError("Embedding/chunk count mismatch")
+
         self.index.add(embeddings)
         self.chunks.extend(chunks)
 
     def search(self, query_emb, k=5):
-        _, I = self.index.search(query_emb, k)
-        return [self.chunks[i] for i in I[0]]
 
+        if self.index.ntotal == 0:
+            return []
+
+        k = min(k, self.index.ntotal)
+
+        _, indices = self.index.search(query_emb, k)
+
+        return [
+            self.chunks[i]
+            for i in indices[0]
+            if 0 <= i < len(self.chunks)
+        ]
+
+
+# ---------------- GEMINI ANSWER ----------------
 
 def generate_answer(query, context):
+
     prompt = f"""
-Use ONLY the context below. If not found, reply "Not found in PDF".
+You are a helpful document question-answering assistant.
+
+Answer using ONLY the supplied document context.
+
+If the answer is not present, say:
+Not found in PDF.
 
 Context:
-{ "\n\n".join(context) }
+{chr(10).join(context)}
 
-Question: {query}
+Question:
+{query}
 
 Answer:
 """
-    model = genai.GenerativeModel(CHAT_MODEL)
-    return model.generate_content(prompt).text
 
+    model = genai.GenerativeModel(CHAT_MODEL)
+
+    response = model.generate_content(prompt)
+
+    return response.text
+
+
+# ---------------- PROCESS PDF ----------------
 
 async def process_pdf(pdf_path):
-    print("[+] Reading PDF...")
-    text = await asyncio.to_thread(extract_text, pdf_path)
+
+    print("\n[+] Reading PDF...")
+
+    text = await asyncio.to_thread(
+        extract_text,
+        pdf_path
+    )
+
+    if not text.strip():
+        raise ValueError(
+            "PDF contains no extractable text. "
+            "It may be scanned; OCR is required."
+        )
 
     print("[+] Chunking...")
-    chunks = await asyncio.to_thread(chunk_text, text)
 
-    print("[+] Embedding...")
-    embeddings = await asyncio.to_thread(embed, chunks)
+    chunks = await asyncio.to_thread(
+        chunk_text,
+        text
+    )
+
+    if not chunks:
+        raise ValueError("No chunks generated")
+
+    print(f"[+] Generated {len(chunks)} chunks")
+
+    print("[+] Generating embeddings...")
+
+    embeddings = await asyncio.to_thread(
+        embed,
+        chunks,
+        "retrieval_document"
+    )
 
     store = VectorStore(embeddings.shape[1])
-    await asyncio.to_thread(store.add, embeddings, chunks)
 
-    print("[+] Ready! Ask questions.\n")
+    await asyncio.to_thread(
+        store.add,
+        embeddings,
+        chunks
+    )
+
+    print("[+] FAISS index ready!")
+
     return store
 
 
+# ---------------- INTERACTIVE Q&A ----------------
+
 async def interactive_qa(store):
+
     while True:
-        query = await aioconsole.ainput("Your question: ")
 
-        if query.lower() in ["exit", "quit"]:
-            break
-        elif query.lower() == 'new':
-            await main()
-            break
+        query = await aioconsole.ainput(
+            "\nYour question (new/quit): "
+        )
 
-        q_emb = await asyncio.to_thread(embed, [query])
-        context = await asyncio.to_thread(store.search, q_emb.reshape(1, -1), 5)
-        answer = await asyncio.to_thread(generate_answer, query, context)
+        query = query.strip()
 
-        print("\n--- ANSWER ---")
-        print(answer)
-        print("--------------\n")
+        if query.lower() in ("quit", "exit"):
+            print("Exiting application.")
+            return "quit"
 
+        if query.lower() == "new":
+            print("Upload another PDF using Thunder Client.")
+            return "new"
+
+        if not query:
+            continue
+
+        try:
+
+            query_embedding = await asyncio.to_thread(
+                embed,
+                [query],
+                "retrieval_query"
+            )
+
+            context = await asyncio.to_thread(
+                store.search,
+                query_embedding,
+                5
+            )
+
+            answer = await asyncio.to_thread(
+                generate_answer,
+                query,
+                context
+            )
+
+            print("\n--------- ANSWER ---------")
+            print(answer)
+            print("--------------------------")
+
+        except Exception as e:
+            print(f"[ERROR] Query failed: {e}")
+
+
+# ---------------- WAIT FOR UPLOAD ----------------
+
+async def wait_for_upload():
+
+    print("\nWaiting for PDF upload through Flask API...")
+
+    while True:
+
+        if os.path.exists(PDF_PATH_FILE):
+
+            try:
+
+                with open(
+                    PDF_PATH_FILE,
+                    "r",
+                    encoding="utf-8"
+                ) as f:
+                    pdf_path = f.read().strip()
+
+                # Remove notification after reading it
+                os.remove(PDF_PATH_FILE)
+
+                if pdf_path and os.path.isfile(pdf_path):
+                    return pdf_path
+
+                print("[!] Uploaded PDF path is invalid.")
+
+            except FileNotFoundError:
+                pass
+
+        await asyncio.sleep(1)
+
+
+# ---------------- MAIN ----------------
 
 async def main():
-    print("Waiting for PDF upload...")
 
     while True:
-        if not os.path.exists(PDF_PATH_FILE):
-            await asyncio.sleep(1)
-            continue
 
-        with open(PDF_PATH_FILE) as f:
-            pdf_path = f.read().strip()
+        pdf_path = await wait_for_upload()
 
-        if not os.path.exists(pdf_path):
-            print("Uploaded path does not exist yet. Waiting...")
-            await asyncio.sleep(1)
-            continue
+        print(f"\n[+] PDF detected: {pdf_path}")
 
-        print(f"Found uploaded PDF: {pdf_path}")
+        try:
 
-        store = await process_pdf(pdf_path)
+            store = await process_pdf(pdf_path)
 
-        # After processing, delete pdf_path.txt, NOT the PDF itself
-        os.remove(PDF_PATH_FILE)
+            print("\n[+] Ready! Ask questions.")
 
-        await interactive_qa(store)
+            result = await interactive_qa(store)
+
+            if result == "quit":
+                break
+
+        except Exception as e:
+
+            print(f"\n[ERROR] PDF processing failed: {e}")
+            print("Waiting for another upload...")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+
+    try:
+        asyncio.run(main())
+
+    except KeyboardInterrupt:
+        print("\nApplication stopped.")
